@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Passi Monitor</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="login-view" class="login-shell hidden">
+    <div class="login-card">
+      <div class="brand-badge">PASSI MONITOR</div>
+      <h1>Мониторинг сервера</h1>
+      <p class="muted">
+        Ресурсы хоста, контейнеры Podman, PostgreSQL, Redis, HAProxy, сеть, безопасность и история метрик.
+        Доступ только для <code>admin@passi.cloud</code>.
+      </p>
+      <a class="btn btn-primary" href="/auth/login">Войти через Passi</a>
+    </div>
+  </div>
+
+  <div id="app-view" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-dot"></span>
+        <span class="brand-title">Passi Monitor</span>
+        <span id="last-updated" class="pill muted">—</span>
+      </div>
+      <div class="topbar-controls">
+        <div class="range-group" id="range-group">
+          <button data-range="1h" class="range-btn active">1ч</button>
+          <button data-range="6h" class="range-btn">6ч</button>
+          <button data-range="24h" class="range-btn">24ч</button>
+          <button data-range="7d" class="range-btn">7д</button>
+          <button data-range="30d" class="range-btn">30д</button>
+          <button data-range="90d" class="range-btn">90д</button>
+        </div>
+        <button id="refresh-btn" class="btn btn-ghost" title="Обновить сейчас">↻</button>
+        <label class="auto-toggle">
+          <input type="checkbox" id="auto-refresh" checked />
+          <span>30с</span>
+        </label>
+        <span id="user-email" class="pill"></span>
+        <button id="logout-btn" class="btn btn-ghost">Выйти</button>
+      </div>
+    </header>
+
+    <div id="alert-banner" class="alert-banner hidden"></div>
+
+    <nav class="tabs" id="tabs">
+      <button class="tab active" data-tab="overview">Обзор</button>
+      <button class="tab" data-tab="services">Сервисы <span id="tab-svc-count" class="badge">0</span></button>
+      <button class="tab" data-tab="databases">Базы данных</button>
+      <button class="tab" data-tab="network">Сеть и HAProxy</button>
+      <button class="tab" data-tab="security">Безопасность</button>
+      <button class="tab" data-tab="incidents">Инциденты <span id="tab-inc-count" class="badge">0</span></button>
+    </nav>
+
+    <main class="content">
+      <!-- OVERVIEW TAB -->
+      <section id="tab-overview" class="tab-panel active">
+        <div class="kpi-grid" id="host-kpis"></div>
+        <div class="chart-grid">
+          <div class="card">
+            <div class="card-head">
+              <h3>CPU хоста (%)</h3>
+              <span class="legend" id="legend-cpu"></span>
+            </div>
+            <div class="chart-box" id="chart-cpu"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>Память и Swap (MiB)</h3>
+              <span class="legend" id="legend-mem"></span>
+            </div>
+            <div class="chart-box" id="chart-mem"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>Диск I/O (KB/s)</h3>
+              <span class="legend" id="legend-diskio"></span>
+            </div>
+            <div class="chart-box" id="chart-diskio"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>Сеть RX / TX (KB/s)</h3>
+              <span class="legend" id="legend-net"></span>
+            </div>
+            <div class="chart-box" id="chart-net"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SERVICES TAB -->
+      <section id="tab-services" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <h3>Контейнеры Podman</h3>
+            <div class="inline-controls">
+              <input id="svc-filter" class="input" placeholder="Фильтр по имени..." />
+              <select id="svc-sort" class="input">
+                <option value="mem">Сортировка: Память ↓</option>
+                <option value="cpu">Сортировка: CPU ↓</option>
+                <option value="name">Сортировка: Имя A-Z</option>
+                <option value="restarts">Сортировка: Рестарты ↓</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Сервис</th>
+                  <th>Статус</th>
+                  <th>CPU %</th>
+                  <th>Память</th>
+                  <th>PIDs</th>
+                  <th>Рестарты</th>
+                  <th>OOM</th>
+                  <th>Аптайм</th>
+                </tr>
+              </thead>
+              <tbody id="services-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="chart-grid" style="margin-top:16px">
+          <div class="card">
+            <div class="card-head">
+              <h3>История CPU сервиса: <span id="selected-svc-name">—</span></h3>
+            </div>
+            <div class="chart-box" id="chart-svc-cpu"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>История RAM сервиса (MiB): <span id="selected-svc-name-mem">—</span></h3>
+            </div>
+            <div class="chart-box" id="chart-svc-mem"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- DATABASES TAB -->
+      <section id="tab-databases" class="tab-panel">
+        <div class="kpi-grid" id="db-kpis"></div>
+        <div class="chart-grid">
+          <div class="card">
+            <div class="card-head">
+              <h3>PostgreSQL подключения</h3>
+              <span class="legend" id="legend-pg-conn"></span>
+            </div>
+            <div class="chart-box" id="chart-pg-conn"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>Redis память (MiB) и Cache Hit %</h3>
+              <span class="legend" id="legend-redis"></span>
+            </div>
+            <div class="chart-box" id="chart-redis"></div>
+          </div>
+        </div>
+        <div class="card" style="margin-top:16px">
+          <div class="card-head"><h3>Размеры баз PostgreSQL</h3></div>
+          <div id="pg-db-bars" class="bar-list"></div>
+        </div>
+      </section>
+
+      <!-- NETWORK & HAPROXY TAB -->
+      <section id="tab-network" class="tab-panel">
+        <div class="chart-grid">
+          <div class="card">
+            <div class="card-head">
+              <h3>TCP сокеты (ESTABLISHED / TIME_WAIT)</h3>
+              <span class="legend" id="legend-tcp"></span>
+            </div>
+            <div class="chart-box" id="chart-tcp"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>HAProxy HTTP ответы (2xx / 4xx / 5xx)</h3>
+              <span class="legend" id="legend-http"></span>
+            </div>
+            <div class="chart-box" id="chart-http"></div>
+          </div>
+        </div>
+        <div class="card" style="margin-top:16px">
+          <div class="card-head"><h3>HAProxy бэкенды</h3></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Бэкенд</th>
+                  <th>Статус</th>
+                  <th>Активные сессии</th>
+                  <th>Avg Response (ms)</th>
+                  <th>2xx</th>
+                  <th>4xx</th>
+                  <th>5xx</th>
+                </tr>
+              </thead>
+              <tbody id="haproxy-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECURITY TAB -->
+      <section id="tab-security" class="tab-panel">
+        <div class="kpi-grid" id="sec-kpis"></div>
+        <div class="chart-grid">
+          <div class="card">
+            <div class="card-head">
+              <h3>Неудачные попытки SSH и HTTP 4xx/5xx</h3>
+              <span class="legend" id="legend-sec"></span>
+            </div>
+            <div class="chart-box" id="chart-sec"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>WireGuard пиры</h3></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Интерфейс</th>
+                    <th>Пир</th>
+                    <th>Allowed IPs</th>
+                    <th>Handshake</th>
+                    <th>RX / TX</th>
+                  </tr>
+                </thead>
+                <tbody id="wg-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        <div class="card" style="margin-top:16px">
+          <div class="card-head"><h3>Аудит passi-secrets (последние события)</h3></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Время</th>
+                  <th>Актор</th>
+                  <th>Действие</th>
+                  <th>Сервис</th>
+                  <th>Ключ</th>
+                  <th>Детали</th>
+                </tr>
+              </thead>
+              <tbody id="audit-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- INCIDENTS TAB -->
+      <section id="tab-incidents" class="tab-panel">
+        <div class="card">
+          <div class="card-head"><h3>Журнал инцидентов и предупреждений</h3></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Уровень</th>
+                  <th>Событие</th>
+                  <th>Детали</th>
+                  <th>Начало</th>
+                  <th>Статус</th>
+                  <th>Действие</th>
+                </tr>
+              </thead>
+              <tbody id="incidents-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="chart-tooltip" class="chart-tooltip hidden"></div>
+  <script src="/charts.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
