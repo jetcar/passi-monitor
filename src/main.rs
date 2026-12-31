@@ -3,7 +3,7 @@ use passi_monitor::{
     alerts,
     api::{AppState, PrevCounters, build_router},
     archive::{S3ArchiveConfig, archive_pending_days},
-    auth::{OidcConfig, SessionKey, parse_admin_emails},
+    auth::{McpOAuthConfig, OidcConfig, SessionKey, parse_admin_emails},
     models::LatestSnapshot,
     probes::{ProbeConfig, ProbeDeltaState, poll_databases},
     store::MonitorStore,
@@ -48,6 +48,7 @@ async fn main() {
     let admin_emails =
         parse_admin_emails(std::env::var("PASSI_MONITOR_ADMIN_EMAILS").ok().as_deref());
     let oidc = OidcConfig::from_environment();
+    let mcp_oauth = McpOAuthConfig::from_environment();
     let store = MonitorStore::open(&db_path).expect("Failed to open monitor SQLite DB");
     let probe_cfg = ProbeConfig::from_environment();
     let http_client = reqwest::Client::builder()
@@ -62,6 +63,7 @@ async fn main() {
         admin_emails,
         ingest_token,
         oidc,
+        mcp_oauth,
         wwwroot,
         latest: Arc::new(RwLock::new(LatestSnapshot::default())),
         prev: Arc::new(Mutex::new(PrevCounters::default())),

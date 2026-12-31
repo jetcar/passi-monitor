@@ -20,6 +20,18 @@ pub struct HostIngestPayload {
     pub secrets_audit: Vec<SecretsAuditRow>,
     #[serde(default)]
     pub logs: Vec<IngestLogEntry>,
+    #[serde(default)]
+    pub os_updates: Option<OsUpdateStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OsUpdateStatus {
+    pub kernel: String,
+    pub reboot_required: bool,
+    pub pending_updates: u64,
+    pub security_updates: u64,
+    #[serde(default)]
+    pub reboot_pkgs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,5 +279,6 @@ pub struct LatestSnapshot {
     pub wireguard: Vec<WireguardPeerMetric>,
     pub infra_pull: Option<InfraPullStatus>,
     pub failed_systemd_units: Vec<String>,
+    pub os_updates: Option<OsUpdateStatus>,
     pub updated_at: Option<i64>,
 }

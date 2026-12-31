@@ -5,9 +5,9 @@ use crate::{
     alerts,
     archive::{S3ArchiveConfig, archive_pending_days},
     auth::{
-        self, LOGGED_OUT_COOKIE_NAME, OidcConfig, SessionKey, clear_logged_out_cookie,
-        clear_session_cookie, make_logged_out_cookie, make_session_cookie, read_cookie,
-        read_session_user, verify_bearer_token,
+        self, LOGGED_OUT_COOKIE_NAME, McpOAuthConfig, OidcConfig, SessionKey,
+        clear_logged_out_cookie, clear_session_cookie, make_logged_out_cookie, make_session_cookie,
+        read_cookie, read_session_user, verify_bearer_token,
     },
     models::{ContainerSample, HostIngestPayload, HostSample, LatestSnapshot, SecuritySample},
     probes::{ProbeConfig, ProbeDeltaState},
@@ -62,6 +62,7 @@ pub struct AppState {
     pub admin_emails: HashSet<String>,
     pub ingest_token: String,
     pub oidc: Option<OidcConfig>,
+    pub mcp_oauth: Option<McpOAuthConfig>,
     pub wwwroot: PathBuf,
     pub latest: Arc<RwLock<LatestSnapshot>>,
     pub prev: Arc<Mutex<PrevCounters>>,
@@ -123,6 +124,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/logs", get(api_logs))
         .route("/api/v1/logs/stats", get(api_logs_stats))
         .route("/api/v1/logs/archive-now", post(api_logs_archive_now))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(crate::mcp::protected_resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(crate::mcp::protected_resource_metadata),
+        )
+        .route(
+            "/mcp",
+            post(crate::mcp::mcp_endpoint)
+                .get(crate::mcp::mcp_method_not_allowed)
+                .delete(crate::mcp::mcp_method_not_allowed),
+        )
         .route("/", get(serve_index))
         .route("/styles.css", get(serve_css))
         .route("/charts.js", get(serve_charts_js))
@@ -318,6 +333,7 @@ async fn internal_ingest(
         now_ts,
     );
     alerts::evaluate_security(&state.store, &sec_sample, now_ts);
+    alerts::evaluate_os_updates(&state.store, payload.os_updates.as_ref(), now_ts);
 
     {
         let mut latest = state.latest.write().expect("latest lock poisoned");
@@ -330,6 +346,9 @@ async fn internal_ingest(
         latest.wireguard = payload.wireguard;
         latest.infra_pull = payload.infra_pull;
         latest.failed_systemd_units = payload.failed_systemd_units;
+        if payload.os_updates.is_some() {
+            latest.os_updates = payload.os_updates;
+        }
         latest.updated_at = Some(now_ts);
     }
 

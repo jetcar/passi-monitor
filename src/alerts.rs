@@ -1,7 +1,9 @@
 //! Deterministic alert rule evaluation producing active warnings and persisted incidents.
 
 use crate::{
-    models::{ContainerSample, DbSample, HostSample, InfraPullStatus, SecuritySample},
+    models::{
+        ContainerSample, DbSample, HostSample, InfraPullStatus, OsUpdateStatus, SecuritySample,
+    },
     store::MonitorStore,
 };
 
@@ -174,4 +176,29 @@ pub fn evaluate_security(store: &MonitorStore, sec: &SecuritySample, now_ts: i64
             now_ts,
         );
     }
+}
+
+pub fn evaluate_os_updates(store: &MonitorStore, os: Option<&OsUpdateStatus>, now_ts: i64) {
+    let Some(os) = os else {
+        return;
+    };
+    let detail = if os.reboot_pkgs.is_empty() {
+        format!(
+            "Ядро {}, запланирована авто-перезагрузка в 03:30 UTC",
+            os.kernel
+        )
+    } else {
+        format!(
+            "Пакеты: {} (авто-перезагрузка в 03:30 UTC)",
+            os.reboot_pkgs.join(", ")
+        )
+    };
+    let _ = store.sync_incident(
+        "os_reboot_required",
+        os.reboot_required,
+        "warn",
+        "Требуется перезагрузка сервера",
+        &detail,
+        now_ts,
+    );
 }

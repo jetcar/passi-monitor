@@ -291,10 +291,24 @@
     const failed = ov.snapshot.failed_systemd_units || [];
     const wg = ov.snapshot.wireguard || [];
     const sec = ov.snapshot.security || {};
+    const osu = ov.snapshot.os_updates || null;
     const commitShort = pull.commit ? pull.commit.slice(0, 8) : "—";
     const pullOk = !pull.failed;
+    const osBadge = osu
+      ? osu.reboot_required
+        ? `<span class="status-pill st-warn">Ребут в 03:30 UTC</span>`
+        : `<span class="status-pill st-ok">ОС актуальна</span>`
+      : `<span class="status-pill st-muted">—</span>`;
+    const osSub = osu
+      ? `Ядро ${esc(osu.kernel)} · обновлений: ${osu.pending_updates} (sec: ${osu.security_updates})`
+      : "Ожидание данных ОС";
 
     document.getElementById("sec-kpis").innerHTML = `
+      <div class="kpi">
+        <div class="kpi-label">Обновления ОС</div>
+        <div class="kpi-value" style="font-size:16px;margin:8px 0">${osBadge}</div>
+        <div class="kpi-sub">${osSub}</div>
+      </div>
       <div class="kpi">
         <div class="kpi-label">passi-infra-pull</div>
         <div class="kpi-value">${esc(commitShort)}</div>

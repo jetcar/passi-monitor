@@ -127,6 +127,9 @@ struct JwksDoc {
 struct JwkKey {
     kty: String,
     kid: Option<String>,
+    #[serde(rename = "use")]
+    key_use: Option<String>,
+    alg: Option<String>,
     n: Option<String>,
     e: Option<String>,
 }
@@ -382,5 +385,296 @@ fn parse_oidc_resource(raw: Option<&str>) -> Option<String> {
         None => None,
         Some(v) if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off") => None,
         Some(v) => Some(v.to_owned()),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpAuthError {
+    Unauthorized,
+    Forbidden,
+}
+
+#[derive(Clone)]
+struct CachedRsaJwk {
+    kid: Option<String>,
+    n: String,
+    e: String,
+}
+
+struct CachedJwks {
+    keys: Vec<CachedRsaJwk>,
+    expires: Instant,
+}
+
+#[derive(Deserialize)]
+struct McpAccessClaims {
+    sub: String,
+    iss: String,
+    aud: serde_json::Value,
+    exp: i64,
+    iat: i64,
+    #[serde(default)]
+    nbf: Option<i64>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(
+        default,
+        rename = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress"
+    )]
+    email_uri: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    jti: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct McpOAuthConfig {
+    pub issuer: String,
+    pub jwks_uri: String,
+    pub public_url: String,
+    pub resource: String,
+    pub admin_emails: HashSet<String>,
+    client: reqwest::Client,
+    jwks_cache: Arc<tokio::sync::Mutex<Option<CachedJwks>>>,
+    last_refresh: Arc<tokio::sync::Mutex<Option<Instant>>>,
+}
+
+impl McpOAuthConfig {
+    pub fn from_environment() -> Option<Self> {
+        let env = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        let issuer = env("PASSI_OIDC_ISSUER")?.trim_end_matches('/').to_owned();
+        let public_url = env("PASSI_MONITOR_PUBLIC_URL")
+            .map(|u| u.trim_end_matches('/').to_owned())
+            .or_else(|| {
+                let redirect = env("PASSI_OIDC_REDIRECT_URI")?;
+                let parsed = url::Url::parse(&redirect).ok()?;
+                let host = parsed.host_str()?;
+                let origin = match parsed.port() {
+                    Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                    None => format!("{}://{host}", parsed.scheme()),
+                };
+                Some(origin)
+            })?;
+        let resource =
+            env("PASSI_MONITOR_MCP_RESOURCE").unwrap_or_else(|| format!("{public_url}/mcp"));
+        let jwks_uri =
+            env("PASSI_OIDC_JWKS_URI").unwrap_or_else(|| format!("{issuer}/.well-known/jwks"));
+        let admin_emails = parse_admin_emails(env("PASSI_MONITOR_ADMIN_EMAILS").as_deref());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .ok()?;
+        Some(Self {
+            issuer,
+            jwks_uri,
+            public_url,
+            resource,
+            admin_emails,
+            client,
+            jwks_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            last_refresh: Arc::new(tokio::sync::Mutex::new(None)),
+        })
+    }
+
+    pub fn new(
+        issuer: impl Into<String>,
+        jwks_uri: impl Into<String>,
+        public_url: impl Into<String>,
+        resource: impl Into<String>,
+        admin_emails: HashSet<String>,
+    ) -> Self {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("Failed to build MCP OAuth HTTP client");
+        Self {
+            issuer: issuer.into().trim_end_matches('/').to_owned(),
+            jwks_uri: jwks_uri.into(),
+            public_url: public_url.into().trim_end_matches('/').to_owned(),
+            resource: resource.into(),
+            admin_emails,
+            client,
+            jwks_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            last_refresh: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+
+    pub fn protected_resource_metadata(&self) -> serde_json::Value {
+        serde_json::json!({
+            "resource": self.resource,
+            "authorization_servers": [self.issuer],
+            "scopes_supported": ["openid", "email", "profile"],
+            "bearer_methods_supported": ["header"],
+            "resource_name": "Passi Monitor"
+        })
+    }
+
+    pub fn www_authenticate_header(&self) -> String {
+        format!(
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\", error=\"invalid_token\"",
+            self.public_url
+        )
+    }
+
+    async fn cached_key(&self, kid: &str, grace: Duration) -> Option<CachedRsaJwk> {
+        let guard = self.jwks_cache.lock().await;
+        let cached = guard.as_ref()?;
+        if cached.expires + grace <= Instant::now() {
+            return None;
+        }
+        cached
+            .keys
+            .iter()
+            .find(|k| k.kid.as_deref() == Some(kid))
+            .cloned()
+    }
+
+    async fn resolve_signing_key(&self, kid: &str) -> Result<CachedRsaJwk, McpAuthError> {
+        if let Some(key) = self.cached_key(kid, Duration::ZERO).await {
+            return Ok(key);
+        }
+        let mut last_refresh = self.last_refresh.lock().await;
+        if let Some(key) = self.cached_key(kid, Duration::ZERO).await {
+            return Ok(key);
+        }
+        if last_refresh.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return self
+                .cached_key(kid, Duration::from_secs(3600))
+                .await
+                .ok_or(McpAuthError::Unauthorized);
+        }
+        *last_refresh = Some(Instant::now());
+
+        let fetched = async {
+            let resp = self.client.get(&self.jwks_uri).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            resp.json::<JwksDoc>().await.ok()
+        }
+        .await;
+
+        let Some(doc) = fetched else {
+            return self
+                .cached_key(kid, Duration::from_secs(3600))
+                .await
+                .ok_or(McpAuthError::Unauthorized);
+        };
+
+        let keys: Vec<CachedRsaJwk> = doc
+            .keys
+            .into_iter()
+            .take(32)
+            .filter(|k| {
+                k.kty == "RSA"
+                    && k.key_use.as_deref().is_none_or(|u| u == "sig")
+                    && k.alg.as_deref().is_none_or(|a| a == "RS256")
+            })
+            .filter_map(|k| {
+                Some(CachedRsaJwk {
+                    kid: k.kid,
+                    n: k.n?,
+                    e: k.e?,
+                })
+            })
+            .collect();
+
+        let matched = keys.iter().find(|k| k.kid.as_deref() == Some(kid)).cloned();
+        *self.jwks_cache.lock().await = Some(CachedJwks {
+            keys,
+            expires: Instant::now() + Duration::from_secs(300),
+        });
+        matched.ok_or(McpAuthError::Unauthorized)
+    }
+
+    pub async fn verify_bearer(&self, headers: &HeaderMap) -> Result<String, McpAuthError> {
+        if headers
+            .get_all(axum::http::header::AUTHORIZATION)
+            .iter()
+            .count()
+            != 1
+        {
+            return Err(McpAuthError::Unauthorized);
+        }
+        let raw = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or(McpAuthError::Unauthorized)?;
+        let (scheme, rest) = raw
+            .trim()
+            .split_once(' ')
+            .ok_or(McpAuthError::Unauthorized)?;
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return Err(McpAuthError::Unauthorized);
+        }
+        let token = rest.trim();
+        if token.is_empty() || token.len() > 16384 {
+            return Err(McpAuthError::Unauthorized);
+        }
+
+        let header = decode_header(token).map_err(|_| McpAuthError::Unauthorized)?;
+        if header.alg != Algorithm::RS256 {
+            return Err(McpAuthError::Unauthorized);
+        }
+        let kid = header.kid.ok_or(McpAuthError::Unauthorized)?;
+        if kid.is_empty() || kid.len() > 200 {
+            return Err(McpAuthError::Unauthorized);
+        }
+
+        let jwk = self.resolve_signing_key(&kid).await?;
+        let decoding_key = DecodingKey::from_rsa_components(&jwk.n, &jwk.e)
+            .map_err(|_| McpAuthError::Unauthorized)?;
+
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.validate_nbf = true;
+        validation.leeway = 30;
+        validation.set_issuer(&[&self.issuer]);
+        validation.set_audience(&[&self.resource]);
+        validation.set_required_spec_claims(&["sub", "iss", "aud", "exp", "iat"]);
+
+        let claims = decode::<McpAccessClaims>(token, &decoding_key, &validation)
+            .map_err(|_| McpAuthError::Unauthorized)?
+            .claims;
+        let _ = (&claims.iss, &claims.aud, &claims.exp, &claims.nbf);
+
+        if claims.sub.trim().is_empty() || claims.iat > Utc::now().timestamp() + 60 {
+            return Err(McpAuthError::Unauthorized);
+        }
+        if claims
+            .client_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            || claims.jti.as_deref().is_none_or(|s| s.trim().is_empty())
+            || !claims
+                .scope
+                .as_deref()
+                .is_some_and(|s| s.split_whitespace().any(|v| v == "email"))
+        {
+            return Err(McpAuthError::Unauthorized);
+        }
+
+        let email = claims
+            .email
+            .or(claims.email_uri)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .ok_or(McpAuthError::Unauthorized)?;
+
+        if !self.admin_emails.contains(&email) {
+            return Err(McpAuthError::Forbidden);
+        }
+        Ok(email)
     }
 }
