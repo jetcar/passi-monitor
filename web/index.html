@@ -53,6 +53,7 @@
       <button class="tab" data-tab="databases">Базы данных</button>
       <button class="tab" data-tab="network">Сеть и HAProxy</button>
       <button class="tab" data-tab="security">Безопасность</button>
+      <button class="tab" data-tab="logs">Логи</button>
       <button class="tab" data-tab="incidents">Инциденты <span id="tab-inc-count" class="badge">0</span></button>
     </nav>
 
@@ -251,6 +252,51 @@
               </thead>
               <tbody id="audit-tbody"></tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- LOGS TAB -->
+      <section id="tab-logs" class="tab-panel">
+        <div class="log-stats-bar" id="log-stats-bar"></div>
+        <div class="card">
+          <div class="card-head">
+            <h3>Логи сервисов</h3>
+            <div class="inline-controls">
+              <select id="log-service" class="input">
+                <option value="all">Все сервисы</option>
+              </select>
+              <select id="log-level" class="input">
+                <option value="all">Все уровни</option>
+                <option value="ERROR+">ERROR+</option>
+                <option value="WARN+">WARN+</option>
+                <option value="INFO">INFO</option>
+                <option value="DEBUG">DEBUG</option>
+              </select>
+              <input id="log-search" class="input" placeholder="Поиск по логам..." style="min-width:210px" />
+              <select id="log-limit" class="input">
+                <option value="200">200 строк</option>
+                <option value="500">500 строк</option>
+              </select>
+              <button id="log-refresh-btn" class="btn btn-sm">Обновить</button>
+              <button id="log-download-btn" class="btn btn-sm">Скачать .jsonl</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table log-table">
+              <thead>
+                <tr>
+                  <th>Время</th>
+                  <th>Сервис</th>
+                  <th>Уровень</th>
+                  <th>Сообщение</th>
+                </tr>
+              </thead>
+              <tbody id="logs-tbody"></tbody>
+            </table>
+          </div>
+          <div style="margin-top:12px;text-align:center">
+            <button id="log-more-btn" class="btn btn-ghost btn-sm hidden">Загрузить ещё</button>
           </div>
         </div>
       </section>

@@ -5,6 +5,8 @@
     selectedService: null,
     overview: null,
     timer: null,
+    logs: [],
+    logsOldestId: null,
   };
 
   function fmtBytes(b) {
@@ -505,6 +507,71 @@
     });
 
     await loadSelectedServiceHistory();
+    if (state.activeTab === "logs") {
+      await loadLogs(false);
+    }
+  }
+
+  async function loadLogs(append) {
+    const svc = document.getElementById("log-service").value || "all";
+    const lvl = document.getElementById("log-level").value || "all";
+    const q = (document.getElementById("log-search").value || "").trim();
+    const limit = document.getElementById("log-limit").value || "200";
+    const params = new URLSearchParams({ range: state.range, service: svc, level: lvl, limit });
+    if (q) params.set("q", q);
+    if (append && state.logsOldestId) params.set("before_id", String(state.logsOldestId));
+
+    const data = await apiGet(`/api/v1/logs?${params.toString()}`);
+    const sel = document.getElementById("log-service");
+    const curVal = sel.value;
+    const svcs = data.services || [];
+    sel.innerHTML =
+      `<option value="all">Все сервисы (${svcs.length})</option>` +
+      svcs.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
+    if (curVal && (curVal === "all" || svcs.includes(curVal))) sel.value = curVal;
+
+    const st = data.stats;
+    const bar = document.getElementById("log-stats-bar");
+    if (st) {
+      const s3Txt = st.s3_enabled
+        ? `S3/R2 архив (<code>${esc(st.s3_bucket || "")}</code>): архивировано дней — <b>${(st.archived_days || []).length}</b> <button id="archive-now-btn" class="btn btn-sm" style="margin-left:8px">Архивировать</button>`
+        : `S3/R2 архивация: не настроена (храним локально ${st.retention_days}д / макс. ${st.max_rows.toLocaleString("ru-RU")} строк)`;
+      bar.innerHTML = `
+        <div>Логи в БД: <b>${st.total_rows.toLocaleString("ru-RU")}</b> / ${st.max_rows.toLocaleString("ru-RU")} строк · <code>monitor.db</code>: <b>${fmtBytes(st.db_size_bytes)}</b></div>
+        <div>${s3Txt}</div>
+      `;
+      const archBtn = document.getElementById("archive-now-btn");
+      if (archBtn) {
+        archBtn.addEventListener("click", async () => {
+          archBtn.disabled = true;
+          await fetch("/api/v1/logs/archive-now", { method: "POST", credentials: "same-origin" });
+          await loadLogs(false);
+        });
+      }
+    }
+
+    const batch = data.logs || [];
+    state.logs = append ? state.logs.concat(batch) : batch;
+    state.logsOldestId = state.logs.length ? state.logs[state.logs.length - 1].id : null;
+
+    const tbody = document.getElementById("logs-tbody");
+    const lvlCls = (l) =>
+      l === "CRIT" || l === "ERROR" ? "st-crit" : l === "WARN" ? "st-warn" : l === "DEBUG" ? "st-muted" : "st-info";
+    tbody.innerHTML = state.logs.length
+      ? state.logs
+          .map(
+            (r) => `<tr>
+              <td>${new Date(r.ts_ms).toLocaleString("ru-RU")}</td>
+              <td><b>${esc(r.service)}</b></td>
+              <td><span class="status-pill ${lvlCls(r.level)}">${esc(r.level)}</span></td>
+              <td class="log-msg">${esc(r.message)}</td>
+            </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="4" class="muted">Логов по фильтру не найдено</td></tr>`;
+
+    const moreBtn = document.getElementById("log-more-btn");
+    moreBtn.classList.toggle("hidden", batch.length < Number(limit));
   }
 
   function setupEvents() {
@@ -516,7 +583,27 @@
         const tab = btn.getAttribute("data-tab");
         state.activeTab = tab;
         document.getElementById(`tab-${tab}`).classList.add("active");
+        if (tab === "logs") loadLogs(false).catch(() => {});
       });
+    });
+
+    let searchTimer = null;
+    document.getElementById("log-service").addEventListener("change", () => loadLogs(false));
+    document.getElementById("log-level").addEventListener("change", () => loadLogs(false));
+    document.getElementById("log-limit").addEventListener("change", () => loadLogs(false));
+    document.getElementById("log-refresh-btn").addEventListener("click", () => loadLogs(false));
+    document.getElementById("log-more-btn").addEventListener("click", () => loadLogs(true));
+    document.getElementById("log-search").addEventListener("input", () => {
+      if (searchTimer) clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => loadLogs(false), 300);
+    });
+    document.getElementById("log-download-btn").addEventListener("click", () => {
+      const text = state.logs.map((r) => JSON.stringify(r)).join("\n") + "\n";
+      const blob = new Blob([text], { type: "application/x-ndjson" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `passi-logs-${new Date().toISOString().slice(0, 19).replace(/:/g, "-")}.jsonl`;
+      a.click();
     });
 
     document.querySelectorAll("#range-group .range-btn").forEach((btn) => {

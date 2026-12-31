@@ -3,6 +3,7 @@
 
 use crate::{
     alerts,
+    archive::{S3ArchiveConfig, archive_pending_days},
     auth::{
         self, LOGGED_OUT_COOKIE_NAME, OidcConfig, SessionKey, clear_logged_out_cookie,
         clear_session_cookie, make_logged_out_cookie, make_session_cookie, read_cookie,
@@ -67,6 +68,23 @@ pub struct AppState {
     pub probe_cfg: ProbeConfig,
     pub probe_delta: Arc<tokio::sync::Mutex<ProbeDeltaState>>,
     pub http_client: reqwest::Client,
+    pub s3_archive: Option<S3ArchiveConfig>,
+}
+
+#[derive(Deserialize)]
+pub struct LogsQuery {
+    #[serde(default = "default_range")]
+    pub range: String,
+    pub service: Option<String>,
+    pub level: Option<String>,
+    pub q: Option<String>,
+    pub before_id: Option<i64>,
+    #[serde(default = "default_log_limit")]
+    pub limit: i64,
+}
+
+fn default_log_limit() -> i64 {
+    200
 }
 
 #[derive(Deserialize)]
@@ -102,6 +120,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/audit", get(api_audit))
         .route("/api/v1/incidents", get(api_incidents))
         .route("/api/v1/incidents/{id}/ack", post(api_ack_incident))
+        .route("/api/v1/logs", get(api_logs))
+        .route("/api/v1/logs/stats", get(api_logs_stats))
+        .route("/api/v1/logs/archive-now", post(api_logs_archive_now))
         .route("/", get(serve_index))
         .route("/styles.css", get(serve_css))
         .route("/charts.js", get(serve_charts_js))
@@ -234,6 +255,16 @@ async fn internal_ingest(
     }
 
     if let Err(err) = state.store.upsert_secrets_audit(&payload.secrets_audit) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        )
+            .into_response();
+    }
+
+    if !payload.logs.is_empty()
+        && let Err(err) = state.store.insert_service_logs(&payload.logs)
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err })),
@@ -633,6 +664,84 @@ async fn api_ack_incident(
             Json(json!({ "error": err })),
         )
             .into_response(),
+    }
+}
+
+async fn api_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LogsQuery>,
+) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    let now_ts = Utc::now().timestamp();
+    let span = crate::store::range_to_secs(&q.range).min(crate::store::LOG_RETENTION_DAYS * 86400);
+    let since_ms = (now_ts - span) * 1000;
+    let logs = match state.store.query_service_logs(
+        since_ms,
+        q.service.as_deref(),
+        q.level.as_deref(),
+        q.q.as_deref(),
+        q.before_id,
+        q.limit,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err })),
+            )
+                .into_response();
+        }
+    };
+    let services = state.store.list_log_services().unwrap_or_default();
+    let stats = state
+        .store
+        .log_storage_stats(
+            state.s3_archive.is_some(),
+            state.s3_archive.as_ref().map(|c| c.bucket.clone()),
+        )
+        .ok();
+    Json(json!({
+        "logs": logs,
+        "services": services,
+        "stats": stats,
+    }))
+    .into_response()
+}
+
+async fn api_logs_stats(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    match state.store.log_storage_stats(
+        state.s3_archive.is_some(),
+        state.s3_archive.as_ref().map(|c| c.bucket.clone()),
+    ) {
+        Ok(stats) => Json(stats).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_logs_archive_now(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    let Some(cfg) = state.s3_archive.as_ref() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "S3/R2 archive is not configured" })),
+        )
+            .into_response();
+    };
+    match archive_pending_days(&state.store, &state.http_client, cfg).await {
+        Ok(days) => Json(json!({ "ok": true, "archived": days })).into_response(),
+        Err(err) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))).into_response(),
     }
 }
 

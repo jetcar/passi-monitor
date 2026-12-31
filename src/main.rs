@@ -2,6 +2,7 @@ use chrono::Utc;
 use passi_monitor::{
     alerts,
     api::{AppState, PrevCounters, build_router},
+    archive::{S3ArchiveConfig, archive_pending_days},
     auth::{OidcConfig, SessionKey, parse_admin_emails},
     models::LatestSnapshot,
     probes::{ProbeConfig, ProbeDeltaState, poll_databases},
@@ -67,6 +68,7 @@ async fn main() {
         probe_cfg,
         probe_delta: Arc::new(tokio::sync::Mutex::new(ProbeDeltaState::default())),
         http_client,
+        s3_archive: S3ArchiveConfig::from_environment(),
     };
 
     // Background 30s database probe + hourly retention pruning
@@ -86,6 +88,9 @@ async fn main() {
                 latest.databases = Some(db_sample);
             }
             if tick_count.is_multiple_of(120) {
+                if let Some(cfg) = bg_state.s3_archive.as_ref() {
+                    let _ = archive_pending_days(&bg_state.store, &bg_state.http_client, cfg).await;
+                }
                 let _ = bg_state.store.prune_expired(now_ts);
             }
             tick_count = tick_count.wrapping_add(1);

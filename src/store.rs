@@ -2,14 +2,14 @@
 //! secrets audit cache, disk growth forecast, and incident log.
 
 use crate::models::{
-    ContainerSample, DbSample, DiskForecast, HostSample, IncidentRecord, SecretsAuditRow,
-    SecuritySample,
+    ArchivedDayRow, ContainerSample, DbSample, DiskForecast, HostSample, IncidentRecord,
+    IngestLogEntry, LogStorageStats, SecretsAuditRow, SecuritySample, ServiceLogRow,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -18,10 +18,14 @@ const RETENTION_RAW_SECURITY_SEC: i64 = 7 * 86400;
 const RETENTION_5M_SEC: i64 = 14 * 86400;
 const RETENTION_1H_SEC: i64 = 365 * 86400;
 const RETENTION_INCIDENTS_SEC: i64 = 180 * 86400;
+pub const LOG_RETENTION_DAYS: i64 = 7;
+pub const LOG_MAX_ROWS: i64 = 200_000;
+const LOG_MAX_MSG_BYTES: usize = 2048;
 
 #[derive(Clone)]
 pub struct MonitorStore {
     conn: Arc<Mutex<Connection>>,
+    db_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +126,7 @@ impl MonitorStore {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            db_path: path.to_path_buf(),
         })
     }
 
@@ -571,7 +576,251 @@ impl MonitorStore {
                 params![now_ts - RETENTION_INCIDENTS_SEC],
             )
             .map_err(|e| format!("prune incidents: {e}"))?;
+        drop(guard);
+        self.prune_service_logs(now_ts, LOG_MAX_ROWS)?;
         Ok(())
+    }
+
+    pub fn insert_service_logs(&self, entries: &[IngestLogEntry]) -> Result<usize, String> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = guard.transaction().map_err(|e| format!("tx logs: {e}"))?;
+        let mut inserted = 0usize;
+        for e in entries {
+            let svc = e.service.trim();
+            if svc.is_empty() {
+                continue;
+            }
+            let lvl = normalize_log_level(&e.level);
+            let msg = truncate_utf8(&e.message, LOG_MAX_MSG_BYTES);
+            tx.execute(
+                "INSERT INTO service_logs (ts_ms, service, level, message) VALUES (?1, ?2, ?3, ?4)",
+                params![e.ts_ms, svc, lvl, msg],
+            )
+            .map_err(|err| format!("insert service_log: {err}"))?;
+            inserted += 1;
+        }
+        tx.commit().map_err(|e| format!("commit logs: {e}"))?;
+        Ok(inserted)
+    }
+
+    pub fn prune_service_logs(&self, now_ts: i64, max_rows: i64) -> Result<(), String> {
+        let guard = self.conn.lock().expect("sqlite mutex poisoned");
+        let cutoff_ms = (now_ts - LOG_RETENTION_DAYS * 86400) * 1000;
+        guard
+            .execute(
+                "DELETE FROM service_logs WHERE ts_ms < ?1",
+                params![cutoff_ms],
+            )
+            .map_err(|e| format!("prune service_logs age: {e}"))?;
+        let count: i64 = guard
+            .query_row("SELECT COUNT(*) FROM service_logs", [], |r| r.get(0))
+            .map_err(|e| format!("count service_logs: {e}"))?;
+        if count > max_rows {
+            guard
+                .execute(
+                    "DELETE FROM service_logs WHERE id <= (
+                        SELECT id FROM service_logs ORDER BY id DESC LIMIT 1 OFFSET ?1
+                     )",
+                    params![max_rows],
+                )
+                .map_err(|e| format!("prune service_logs cap: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn query_service_logs(
+        &self,
+        since_ms: i64,
+        service: Option<&str>,
+        level_filter: Option<&str>,
+        search: Option<&str>,
+        before_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<ServiceLogRow>, String> {
+        let guard = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut sql = String::from(
+            "SELECT id, ts_ms, service, level, message FROM service_logs WHERE ts_ms >= ?",
+        );
+        let mut bind: Vec<SqlValue> = vec![SqlValue::Integer(since_ms)];
+
+        if let Some(svc) = service
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
+            sql.push_str(" AND service = ?");
+            bind.push(SqlValue::Text(svc.to_owned()));
+        }
+        if let Some(lvl) = level_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        {
+            match lvl.to_ascii_uppercase().as_str() {
+                "ERROR+" => sql.push_str(" AND level IN ('ERROR', 'CRIT')"),
+                "WARN+" => sql.push_str(" AND level IN ('WARN', 'ERROR', 'CRIT')"),
+                other => {
+                    sql.push_str(" AND level = ?");
+                    bind.push(SqlValue::Text(other.to_owned()));
+                }
+            }
+        }
+        if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+            let pat = format!("%{}%", q.to_ascii_lowercase());
+            sql.push_str(" AND (LOWER(message) LIKE ? OR LOWER(service) LIKE ?)");
+            bind.push(SqlValue::Text(pat.clone()));
+            bind.push(SqlValue::Text(pat));
+        }
+        if let Some(bid) = before_id {
+            sql.push_str(" AND id < ?");
+            bind.push(SqlValue::Integer(bid));
+        }
+        let lim = limit.clamp(1, 500);
+        sql.push_str(" ORDER BY id DESC LIMIT ?");
+        bind.push(SqlValue::Integer(lim));
+
+        let mut stmt = guard.prepare(&sql).map_err(|e| format!("prep logs: {e}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind), |r| {
+                Ok(ServiceLogRow {
+                    id: r.get(0)?,
+                    ts_ms: r.get(1)?,
+                    service: r.get(2)?,
+                    level: r.get(3)?,
+                    message: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("query logs: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("row logs: {e}"))
+    }
+
+    pub fn list_log_services(&self) -> Result<Vec<String>, String> {
+        let guard = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = guard
+            .prepare("SELECT DISTINCT service FROM service_logs ORDER BY service ASC")
+            .map_err(|e| format!("prep log services: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("query log services: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("row log services: {e}"))
+    }
+
+    pub fn unarchived_completed_days(&self, today_utc: &str) -> Result<Vec<String>, String> {
+        let guard = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = guard
+            .prepare(
+                "SELECT DISTINCT strftime('%Y-%m-%d', ts_ms / 1000, 'unixepoch') AS d
+                 FROM service_logs
+                 WHERE strftime('%Y-%m-%d', ts_ms / 1000, 'unixepoch') < ?1
+                   AND strftime('%Y-%m-%d', ts_ms / 1000, 'unixepoch') NOT IN (
+                       SELECT day FROM archived_log_days
+                   )
+                 ORDER BY d ASC",
+            )
+            .map_err(|e| format!("prep unarchived days: {e}"))?;
+        let rows = stmt
+            .query_map(params![today_utc], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("query unarchived days: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("row unarchived days: {e}"))
+    }
+
+    pub fn export_day_logs(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Vec<ServiceLogRow>, String> {
+        let guard = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, ts_ms, service, level, message
+                 FROM service_logs
+                 WHERE ts_ms >= ?1 AND ts_ms < ?2
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| format!("prep export day: {e}"))?;
+        let rows = stmt
+            .query_map(params![start_ms, end_ms], |r| {
+                Ok(ServiceLogRow {
+                    id: r.get(0)?,
+                    ts_ms: r.get(1)?,
+                    service: r.get(2)?,
+                    level: r.get(3)?,
+                    message: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("query export day: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("row export day: {e}"))
+    }
+
+    pub fn record_archived_day(&self, row: &ArchivedDayRow) -> Result<(), String> {
+        let guard = self.conn.lock().expect("sqlite mutex poisoned");
+        guard
+            .execute(
+                "INSERT OR REPLACE INTO archived_log_days (day, row_count, bytes_gz, object_key, archived_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![row.day, row.row_count, row.bytes_gz, row.object_key, row.archived_at],
+            )
+            .map_err(|e| format!("record archived day: {e}"))?;
+        Ok(())
+    }
+
+    pub fn log_storage_stats(
+        &self,
+        s3_enabled: bool,
+        s3_bucket: Option<String>,
+    ) -> Result<LogStorageStats, String> {
+        let guard = self.conn.lock().expect("sqlite mutex poisoned");
+        let (total_rows, oldest_ts_ms, newest_ts_ms): (i64, Option<i64>, Option<i64>) = guard
+            .query_row(
+                "SELECT COUNT(*), MIN(ts_ms), MAX(ts_ms) FROM service_logs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| format!("log stats: {e}"))?;
+
+        let mut stmt = guard
+            .prepare(
+                "SELECT day, row_count, bytes_gz, object_key, archived_at
+                 FROM archived_log_days ORDER BY day DESC LIMIT 30",
+            )
+            .map_err(|e| format!("prep archived days: {e}"))?;
+        let archived_days = stmt
+            .query_map([], |r| {
+                Ok(ArchivedDayRow {
+                    day: r.get(0)?,
+                    row_count: r.get(1)?,
+                    bytes_gz: r.get(2)?,
+                    object_key: r.get(3)?,
+                    archived_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("query archived days: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("row archived days: {e}"))?;
+
+        let mut db_size_bytes = std::fs::metadata(&self.db_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let wal_path = PathBuf::from(format!("{}-wal", self.db_path.display()));
+        db_size_bytes = db_size_bytes
+            .saturating_add(std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0));
+
+        Ok(LogStorageStats {
+            total_rows,
+            max_rows: LOG_MAX_ROWS,
+            retention_days: LOG_RETENTION_DAYS,
+            oldest_ts_ms,
+            newest_ts_ms,
+            db_size_bytes,
+            s3_enabled,
+            s3_bucket,
+            archived_days,
+        })
     }
 
     pub fn query_host_history(
@@ -1124,6 +1373,27 @@ fn map_container_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<ContainerHistory
     })
 }
 
+fn normalize_log_level(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "DEBUG" | "TRACE" => "DEBUG",
+        "WARN" | "WARNING" => "WARN",
+        "ERROR" | "ERR" => "ERROR",
+        "CRIT" | "CRITICAL" | "FATAL" | "ALERT" | "EMERG" | "PANIC" => "CRIT",
+        _ => "INFO",
+    }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS host_samples (
     ts INTEGER PRIMARY KEY,
@@ -1301,4 +1571,23 @@ CREATE TABLE IF NOT EXISTS incidents (
     acknowledged_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_incidents_rule_open ON incidents (rule_key, resolved_at);
+
+CREATE TABLE IF NOT EXISTS service_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    service TEXT NOT NULL,
+    level TEXT NOT NULL,
+    message TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_service_logs_ts ON service_logs (ts_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_service_logs_svc_ts ON service_logs (service, ts_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_service_logs_lvl_ts ON service_logs (level, ts_ms DESC);
+
+CREATE TABLE IF NOT EXISTS archived_log_days (
+    day TEXT PRIMARY KEY,
+    row_count INTEGER NOT NULL,
+    bytes_gz INTEGER NOT NULL,
+    object_key TEXT NOT NULL,
+    archived_at INTEGER NOT NULL
+);
 "#;

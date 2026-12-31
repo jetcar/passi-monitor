@@ -18,6 +18,47 @@ pub struct HostIngestPayload {
     pub ssh_failed_delta: i64,
     #[serde(default)]
     pub secrets_audit: Vec<SecretsAuditRow>,
+    #[serde(default)]
+    pub logs: Vec<IngestLogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestLogEntry {
+    pub ts_ms: i64,
+    pub service: String,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceLogRow {
+    pub id: i64,
+    pub ts_ms: i64,
+    pub service: String,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchivedDayRow {
+    pub day: String,
+    pub row_count: i64,
+    pub bytes_gz: i64,
+    pub object_key: String,
+    pub archived_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogStorageStats {
+    pub total_rows: i64,
+    pub max_rows: i64,
+    pub retention_days: i64,
+    pub oldest_ts_ms: Option<i64>,
+    pub newest_ts_ms: Option<i64>,
+    pub db_size_bytes: u64,
+    pub s3_enabled: bool,
+    pub s3_bucket: Option<String>,
+    pub archived_days: Vec<ArchivedDayRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

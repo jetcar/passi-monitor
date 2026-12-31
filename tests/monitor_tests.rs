@@ -5,9 +5,11 @@ use axum::{
 use chrono::Utc;
 use passi_monitor::{
     api::{AppState, PrevCounters, build_router},
+    archive::{S3ArchiveConfig, gzip_ndjson, sign_put_headers},
     auth::{SessionKey, SessionUser, make_session_cookie, parse_admin_emails},
     models::{
-        ContainerRawMetric, HostIngestPayload, HostRawMetrics, LatestSnapshot, SecretsAuditRow,
+        ContainerRawMetric, HostIngestPayload, HostRawMetrics, IngestLogEntry, LatestSnapshot,
+        SecretsAuditRow, ServiceLogRow,
     },
     probes::{ProbeConfig, ProbeDeltaState, parse_haproxy_csv, parse_redis_info},
     store::MonitorStore,
@@ -39,6 +41,7 @@ fn test_state() -> (AppState, TempDir) {
         },
         probe_delta: Arc::new(tokio::sync::Mutex::new(ProbeDeltaState::default())),
         http_client: reqwest::Client::new(),
+        s3_archive: None,
     };
     (state, dir)
 }
@@ -112,6 +115,7 @@ fn sample_payload(
             key: Some("POSTGRES_PASSWORD".to_owned()),
             detail: Some("v2".to_owned()),
         }],
+        logs: vec![],
     }
 }
 
@@ -304,4 +308,112 @@ fn parsers_handle_redis_and_haproxy_formats() {
     assert_eq!(h.backends.len(), 1);
     assert_eq!(h.backends[0].name, "passiwebapi_rust");
     assert_eq!(h.backends[0].rtime_ms, 14);
+}
+
+#[tokio::test]
+async fn logs_auth_filter_prune_and_s3_archive_helpers() {
+    let (state, _dir) = test_state();
+    let admin_cookie = make_session_cookie(
+        &state.session_key,
+        &SessionUser {
+            email: "admin@passi.cloud".to_owned(),
+            exp: Utc::now().timestamp() + 3600,
+        },
+        false,
+    );
+    let now_ts = Utc::now().timestamp();
+    let now_ms = now_ts * 1000;
+    state
+        .store
+        .insert_service_logs(&[
+            IngestLogEntry {
+                ts_ms: now_ms - 5_000,
+                service: "passi-rust".to_owned(),
+                level: "info".to_owned(),
+                message: "GET /health 200".to_owned(),
+            },
+            IngestLogEntry {
+                ts_ms: now_ms - 4_000,
+                service: "passi-rust".to_owned(),
+                level: "error".to_owned(),
+                message: "upstream timeout on oauth".to_owned(),
+            },
+            IngestLogEntry {
+                ts_ms: now_ms - 3_000,
+                service: "postgres".to_owned(),
+                level: "warn".to_owned(),
+                message: "checkpoint starting".to_owned(),
+            },
+        ])
+        .unwrap();
+
+    let app = build_router(state.clone());
+
+    let unauth = app
+        .clone()
+        .oneshot(Request::get("/api/v1/logs").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let ok = app
+        .oneshot(
+            Request::get("/api/v1/logs?range=1h&level=ERROR%2B&q=oauth")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(ok.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let logs = v["logs"].as_array().unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0]["service"], "passi-rust");
+    assert_eq!(logs[0]["level"], "ERROR");
+
+    state.store.prune_service_logs(now_ts, 2).unwrap();
+    let stats = state.store.log_storage_stats(false, None).unwrap();
+    assert_eq!(stats.total_rows, 2);
+
+    let gz = gzip_ndjson(&[ServiceLogRow {
+        id: 1,
+        ts_ms: now_ms,
+        service: "passi-rust".to_owned(),
+        level: "INFO".to_owned(),
+        message: "hello".to_owned(),
+    }])
+    .unwrap();
+    assert!(gz.len() > 10 && gz[0] == 0x1f && gz[1] == 0x8b);
+
+    let cfg = S3ArchiveConfig {
+        endpoint: "https://acct.r2.cloudflarestorage.com".to_owned(),
+        bucket: "passi-logs".to_owned(),
+        region: "auto".to_owned(),
+        access_key_id: "AKIAEXAMPLE".to_owned(),
+        secret_access_key: "SECRETEXAMPLE".to_owned(),
+        prefix: "logs/".to_owned(),
+    };
+    let h1 = sign_put_headers(
+        &cfg,
+        "https://acct.r2.cloudflarestorage.com/passi-logs/logs/2026/12/31.jsonl.gz",
+        &gz,
+        "20261231T120000Z",
+    )
+    .unwrap();
+    let h2 = sign_put_headers(
+        &cfg,
+        "https://acct.r2.cloudflarestorage.com/passi-logs/logs/2026/12/31.jsonl.gz",
+        &gz,
+        "20261231T120000Z",
+    )
+    .unwrap();
+    assert_eq!(h1.authorization, h2.authorization);
+    assert!(
+        h1.authorization
+            .starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261231/auto/s3/aws4_request")
+    );
 }
