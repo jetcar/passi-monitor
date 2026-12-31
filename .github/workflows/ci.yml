@@ -46,6 +46,6 @@ jobs:
           build-args: |
             OS_PATCH_RUN_ID=${{ github.run_id }}-${{ github.run_attempt }}
           tags: |
-            ghcr.io/jetcar/passi-monitor:latest
-            ghcr.io/jetcar/passi-monitor:main
-            ghcr.io/jetcar/passi-monitor:sha-${{ github.sha }}
+            ghcr.io/jetcar/passi-monitor/server:latest
+            ghcr.io/jetcar/passi-monitor/server:main
+            ghcr.io/jetcar/passi-monitor/server:sha-${{ github.sha }}
