@@ -390,8 +390,9 @@ async fn logs_auth_filter_prune_and_s3_archive_helpers() {
     assert!(gz.len() > 10 && gz[0] == 0x1f && gz[1] == 0x8b);
 
     let cfg = S3ArchiveConfig {
-        endpoint: "https://acct.r2.cloudflarestorage.com".to_owned(),
-        bucket: "passi-logs".to_owned(),
+        endpoint: "http://passi-egress:8080".to_owned(),
+        sign_host: Some("storage.googleapis.com".to_owned()),
+        bucket: "passi-monitor-logs-165ca".to_owned(),
         region: "auto".to_owned(),
         access_key_id: "AKIAEXAMPLE".to_owned(),
         secret_access_key: "SECRETEXAMPLE".to_owned(),
@@ -399,18 +400,19 @@ async fn logs_auth_filter_prune_and_s3_archive_helpers() {
     };
     let h1 = sign_put_headers(
         &cfg,
-        "https://acct.r2.cloudflarestorage.com/passi-logs/logs/2026/12/31.jsonl.gz",
+        "http://passi-egress:8080/passi-monitor-logs-165ca/logs/2026/12/31.jsonl.gz",
         &gz,
         "20261231T120000Z",
     )
     .unwrap();
     let h2 = sign_put_headers(
         &cfg,
-        "https://acct.r2.cloudflarestorage.com/passi-logs/logs/2026/12/31.jsonl.gz",
+        "http://passi-egress:8080/passi-monitor-logs-165ca/logs/2026/12/31.jsonl.gz",
         &gz,
         "20261231T120000Z",
     )
     .unwrap();
+    assert_eq!(h1.host, "storage.googleapis.com");
     assert_eq!(h1.authorization, h2.authorization);
     assert!(
         h1.authorization

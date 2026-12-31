@@ -17,6 +17,7 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Debug, Clone)]
 pub struct S3ArchiveConfig {
     pub endpoint: String,
+    pub sign_host: Option<String>,
     pub bucket: String,
     pub region: String,
     pub access_key_id: String,
@@ -35,6 +36,7 @@ impl S3ArchiveConfig {
         let endpoint = env("PASSI_MONITOR_S3_ENDPOINT")?
             .trim_end_matches('/')
             .to_owned();
+        let sign_host = env("PASSI_MONITOR_S3_SIGN_HOST");
         let bucket = env("PASSI_MONITOR_S3_BUCKET")?;
         let access_key_id = env("PASSI_MONITOR_S3_ACCESS_KEY_ID")?;
         let secret_access_key = env("PASSI_MONITOR_S3_SECRET_ACCESS_KEY")?;
@@ -45,6 +47,7 @@ impl S3ArchiveConfig {
         }
         Some(Self {
             endpoint,
+            sign_host,
             bucket,
             region,
             access_key_id,
@@ -94,10 +97,14 @@ pub fn sign_put_headers(
     amz_date: &str,
 ) -> Result<SignedPutHeaders, String> {
     let parsed = Url::parse(full_url).map_err(|e| format!("invalid S3 URL: {e}"))?;
-    let host = match (parsed.host_str(), parsed.port()) {
-        (Some(h), Some(p)) => format!("{h}:{p}"),
-        (Some(h), None) => h.to_owned(),
-        _ => return Err("S3 URL missing host".to_owned()),
+    let host = if let Some(override_host) = cfg.sign_host.as_deref() {
+        override_host.to_owned()
+    } else {
+        match (parsed.host_str(), parsed.port()) {
+            (Some(h), Some(p)) => format!("{h}:{p}"),
+            (Some(h), None) => h.to_owned(),
+            _ => return Err("S3 URL missing host".to_owned()),
+        }
     };
     let canonical_uri = parsed.path();
     let date_stamp = &amz_date[..8];
@@ -159,26 +166,22 @@ pub async fn archive_pending_days(
             continue;
         }
         let gz = gzip_ndjson(&rows)?;
-        let key = format!(
-            "{}{}/{:02}/{:02}.jsonl.gz",
-            cfg.prefix,
-            naive.format("%Y"),
-            naive.format("%m"),
-            naive.format("%d"),
-        );
+        let key = format!("{}{}.jsonl.gz", cfg.prefix, naive.format("%Y/%m/%d"));
         let full_url = format!("{}/{}/{}", cfg.endpoint, cfg.bucket, key);
         let amz_date = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
         let signed = sign_put_headers(cfg, &full_url, &gz, &amz_date)?;
 
-        let resp = client
+        let mut req = client
             .put(&full_url)
             .timeout(Duration::from_secs(60))
-            .header("Host", &signed.host)
             .header("x-amz-date", &signed.amz_date)
             .header("x-amz-content-sha256", &signed.payload_sha256)
             .header("Authorization", &signed.authorization)
-            .header("Content-Type", "application/x-ndjson")
-            .header("Content-Encoding", "gzip")
+            .header("Content-Type", "application/gzip");
+        if cfg.sign_host.is_none() {
+            req = req.header("Host", &signed.host);
+        }
+        let resp = req
             .body(gz.clone())
             .send()
             .await
